@@ -1,14 +1,15 @@
-"""quote0-monitor — ChatGPT(Codex) + GLM 用量本地推送器（Quote/0 墨水屏）。
+"""quote0-monitor — ChatGPT(Codex) + GLM + Google Antigravity 用量本地推送器（Quote/0 墨水屏）。
 
-合并 quote0-burnout 与 quote0-glm 的抓取/渲染/推送为一台 Windows 电脑上的
-常驻小程序：机器开着 = 你在消耗额度 = 数据需要新鲜；关机后无消耗也无需刷新。
+合并 quote0-burnout、quote0-glm 与 Google Antigravity CLI 官方配额抓取为一台 Windows
+电脑上的常驻小程序：机器开着 = 你在消耗额度 = 数据需要新鲜；关机后无消耗也无需刷新。
 
 - 抓取：ChatGPT 走本机 ~/.codex/auth.json 的 token（只读，不刷新不消耗
-  refresh token，与本机 codex CLI 互不干扰）；GLM 走开放平台 API Key。
-- 渲染：直接复用两个项目现成的渲染器，屏幕视觉与现在完全一致。
-- 推送：分别固定到两张循环卡片，ditherType=NONE，推送后立即刷新。
-- 两个 provider 都可以在 config.json（enable_gpt / enable_glm）或界面
-  复选框里单独开关——比如笔记本上不用 Codex，就只开 GLM。
+  refresh token，与本机 codex CLI 互不干扰）；GLM 走开放平台 API Key；
+  Antigravity 走谷歌官方 CLI（`agy usage --json`，免填密钥，共用系统登录态）。
+- 渲染：直接复用现成 1-bit 像素渲染器，三张独立卡片视觉统一。
+- 推送：分别固定到三张循环卡片，ditherType=NONE，推送后立即刷新。
+- 三个 provider 都可以在 config.json（enable_gpt / enable_glm / enable_agy）或界面
+  复选框里单独开关。
 
 用法：
   python monitor.py                     # 打开预览窗口，后台自动刷新推送
@@ -28,6 +29,7 @@ import base64
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -38,11 +40,15 @@ from pathlib import Path
 
 import requests
 
-__version__ = "1.10.3"
+__version__ = "1.11.0"
 
 # 打包成 exe（PyInstaller --onefile）后，__file__ 指向临时解压目录且每次
 # 变化——配置/日志/预览必须落在 exe 自己的目录；渲染器则从打包内部加载。
 _FROZEN = getattr(sys, "frozen", False)
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 HERE = Path(sys.executable).resolve().parent if _FROZEN else Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
 API_BASE = "https://dot.mindreset.tech"
@@ -55,24 +61,97 @@ CONFIG_TEMPLATE = {
     "interval_minutes": 5,
     "enable_gpt": True,
     "enable_glm": True,
+    "enable_agy": True,
     "quote0_api_key": "",
     "quote0_device_id": "",
     "card_gpt": "",
     "card_glm": "",
+    "card_agy": "",
     "glm_api_key": "",
     "glm_plan": "cn",
+}
+
+PROVIDER_SLOTS = (
+    ("card_gpt", "enable_gpt", "ChatGPT"),
+    ("card_glm", "enable_glm", "GLM"),
+    ("card_agy", "enable_agy", "Antigravity"),
+)
+PROVIDER_NAMES = {"gpt": "ChatGPT", "glm": "GLM", "agy": "Antigravity"}
+
+# 模块级后台 CLI 下载状态：关掉配置窗再重开仍能无缝重连进度条
+_AGY_DL = {
+    "lock": threading.Lock(),
+    "running": False,
+    "done": 0,
+    "total": 0,
+    "error": "",
+    "finished": False,
 }
 
 
 # ── 配置与模块装载 ────────────────────────────────────────────────────────────
 
+def _detect_initial_providers() -> dict[str, bool]:
+    """全新电脑首次运行按本机已有环境智能预选数据源，避免未装的 CLI 一上来就报错。"""
+    has_codex = (Path.home() / ".codex" / "auth.json").is_file()
+    local_appdata = Path(os.environ.get("LOCALAPPDATA", "") or (Path.home() / "AppData" / "Local"))
+    has_agy = bool(
+        shutil.which("agy")
+        or (local_appdata / "agy" / "bin" / "agy.exe").is_file()
+        or (Path.home() / ".gemini" / "antigravity").is_dir()
+    )
+    if not has_codex and not has_agy:
+        return {"enable_gpt": False, "enable_glm": True, "enable_agy": False}
+    return {"enable_gpt": has_codex, "enable_glm": False, "enable_agy": has_agy}
+
+
+def probe_codex_env(cfg: dict) -> dict:
+    """探测本机 ChatGPT (Codex) 登录凭证与 CLI 状态。"""
+    if str(cfg.get("codex_access_token", "")).strip():
+        return {"state": "ready", "bin": None, "text": "✓ 已配置 codex_access_token 覆盖凭证"}
+    auth_p = Path.home() / ".codex" / "auth.json"
+    if auth_p.is_file():
+        try:
+            auth = json.loads(auth_p.read_text(encoding="utf-8"))
+            tok = ((auth.get("tokens") or {}).get("access_token") or "").strip()
+            if tok:
+                return {"state": "ready", "bin": None, "text": f"✓ 已检测到本机 Codex 登录凭证（{auth_p}）"}
+        except Exception:
+            pass
+    codex_bin = shutil.which("codex")
+    if codex_bin:
+        return {"state": "no_auth", "bin": codex_bin, "text": "⚠ 已检测到 Codex CLI，但尚未登录（无 ~/.codex/auth.json）"}
+    return {"state": "no_cli", "bin": None, "text": "⚠ 本机未安装/未登录 Codex CLI（若这台电脑不用 Codex，取消勾选 ChatGPT 即可）"}
+
+
+def start_codex_login(codex_bin: str, timeout: int = 180) -> tuple[bool, str]:
+    """弹出可见终端运行 `codex login`，完成后复查 ~/.codex/auth.json。"""
+    try:
+        args = (["cmd.exe", "/c", codex_bin, "login"]
+                if os.name == "nt" and codex_bin.lower().endswith((".cmd", ".bat"))
+                else [codex_bin, "login"])
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
+        subprocess.run(args, timeout=timeout, shell=False, creationflags=flags)
+        if probe_codex_env({})["state"] == "ready":
+            return True, "Codex 登录成功，已检测到 ~/.codex/auth.json。"
+        return False, "未检测到有效登录凭证，请确认已在弹出的终端窗口完成登录。"
+    except subprocess.TimeoutExpired:
+        return False, "Codex 登录等待超时，请重试。"
+    except Exception as e:
+        return False, f"启动 Codex 登录失败（{type(e).__name__}）：{e}"
+
+
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
-        # 首次运行：生成模板并继续（界面模式随后自动弹配置窗口引导填写）
-        save_config(CONFIG_TEMPLATE)
+        # 首次运行：生成模板并按本机已检测到的环境智能预选数据源
+        initial_cfg = dict(CONFIG_TEMPLATE)
+        initial_cfg.update(_detect_initial_providers())
+        save_config(initial_cfg)
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     cfg.setdefault("enable_gpt", True)
     cfg.setdefault("enable_glm", True)
+    cfg.setdefault("enable_agy", True)
+    cfg.setdefault("card_agy", "")
     # 被复用的模块在 import 时读环境变量，先垫好
     os.environ["GLM_API_KEY"] = cfg.get("glm_api_key", "")
     os.environ["GLM_PLAN"] = cfg.get("glm_plan", "cn")
@@ -80,6 +159,8 @@ def load_config() -> dict:
         os.environ["GLM_ORG"] = cfg["glm_org"]
     if cfg.get("glm_project"):
         os.environ["GLM_PROJECT"] = cfg["glm_project"]
+    if cfg.get("agy_bin"):
+        os.environ["AGY_BIN"] = cfg["agy_bin"]
     # 可选：ChatGPT 账号覆盖。不填则用本机 codex 登录（~/.codex/auth.json），
     # 换账号时要么在新账号下 codex login，要么把 token 填到这里。
     if cfg.get("codex_access_token"):
@@ -101,23 +182,28 @@ def _import_from(path: Path, name: str):
     return mod
 
 
-def _default_module_dirs() -> tuple[Path, Path]:
+def _default_module_dirs() -> tuple[Path, Path, Path]:
     """渲染器/provider 的内置位置：源码模式用项目内 bundle/，
     exe 模式用打包时带入的 bundle/——同一棵树，一套逻辑。"""
     base = Path(sys._MEIPASS if _FROZEN else HERE) / "bundle"
-    return base / "burnout", base / "glm"
+    return base / "burnout", base / "glm", base / "agy"
 
 
 def load_modules(cfg: dict):
-    default_burnout, default_glm = _default_module_dirs()
+    default_burnout, default_glm, default_agy = _default_module_dirs()
     burnout_dir = Path(cfg["burnout_dir"]) if cfg.get("burnout_dir") else default_burnout
     glm_dir = Path(cfg["glm_dir"]) if cfg.get("glm_dir") else default_glm
+    agy_dir = Path(cfg["agy_dir"]) if cfg.get("agy_dir") else default_agy
     if not (burnout_dir / "render.py").exists():
         burnout_dir = default_burnout     # 配置里的旧兄弟目录路径已随合并失效 → 回退
     if not (glm_dir / "render.py").exists():
         glm_dir = default_glm
-    if not (burnout_dir / "render.py").exists() or not (glm_dir / "render.py").exists():
-        sys.exit(f"找不到渲染器 bundle：{default_burnout} / {default_glm}")
+    if not (agy_dir / "render.py").exists():
+        agy_dir = default_agy
+    if (not (burnout_dir / "render.py").exists()
+            or not (glm_dir / "render.py").exists()
+            or not (agy_dir / "render.py").exists()):
+        sys.exit(f"找不到渲染器 bundle：{default_burnout} / {default_glm} / {default_agy}")
     sys.path.insert(0, str(burnout_dir))
     from providers import codex as codex_provider
     return {
@@ -125,6 +211,8 @@ def load_modules(cfg: dict):
         "render_gpt": _import_from(burnout_dir / "render.py", "burnout_render"),
         "glm": _import_from(glm_dir / "glm.py", "glm_provider"),
         "render_glm": _import_from(glm_dir / "render.py", "glm_render"),
+        "agy": _import_from(agy_dir / "agy.py", "agy_provider"),
+        "render_agy": _import_from(agy_dir / "render.py", "agy_render"),
     }
 
 
@@ -134,16 +222,22 @@ class Dashboard:
     def __init__(self, cfg: dict, mods: dict):
         self.cfg = cfg
         self.mods = mods
-        self.dev = cfg["quote0_device_id"]
-        self.key = cfg["quote0_api_key"]
         self.tmp = HERE / "tmp"
         self.tmp.mkdir(exist_ok=True)
         # 断网停更支持：每侧保留最后一次成功快照（落盘，重启不丢），
         # 连续失败进入指数退避（5→10→20→40→60 分钟封顶，可配置）
         self.last_good = self._load_last_good()
         self.stale = {k: {"fails": 0, "next_try": 0.0, "pushed": False}
-                      for k in ("gpt", "glm")}
+                      for k in ("gpt", "glm", "agy")}
         self.force_next = False
+
+    @property
+    def dev(self) -> str:
+        return str(self.cfg.get("quote0_device_id", "")).strip()
+
+    @property
+    def key(self) -> str:
+        return str(self.cfg.get("quote0_api_key", "")).strip()
 
     LAST_GOOD_PATH = "last_good.json"
 
@@ -184,6 +278,9 @@ class Dashboard:
         if self.cfg.get("enable_glm", True):
             tasks.append(("GLM", "glm", self.fetch_glm, self.render_glm,
                           "card_glm", "preview_glm.png"))
+        if self.cfg.get("enable_agy", True):
+            tasks.append(("Antigravity", "agy", self.fetch_agy, self.render_agy,
+                          "card_agy", "preview_agy.png"))
         return tasks
 
     def fetch_gpt(self) -> dict:
@@ -199,6 +296,9 @@ class Dashboard:
             if cards is not None:
                 sn["reset_cards"] = cards
         return sn
+
+    def fetch_agy(self) -> dict:
+        return self.mods["agy"].build_snapshot(self.mods["agy"].get_usage())
 
     def fetch_glm_reset_cards(self) -> dict | None:
         """GLM 重置卡可用张数（只读 list 接口；失败返回 None 不影响主流程）。"""
@@ -227,6 +327,10 @@ class Dashboard:
     def render_glm(self, sn: dict, ts: str) -> bytes:
         return self.mods["render_glm"].render_image(
             {"glm": sn, "updated_at": ts, "_cached": bool(sn.get("_cached"))})
+
+    def render_agy(self, sn: dict, ts: str) -> bytes:
+        return self.mods["render_agy"].render_image(
+            {"agy": sn, "updated_at": ts, "_cached": bool(sn.get("_cached"))})
 
     def push_card(self, png: bytes, task_key: str) -> dict:
         """推图；遇 429 限频（双卡同秒碰撞或服务端瞬时限流，实测持续数分钟
@@ -259,11 +363,21 @@ class Dashboard:
     # 网络抖动重试：chatgpt.com 从本机时通时断，一次超时不代表本轮作废。
     # 认证类失败（no auth / 401 / 403 / no key）重试无意义，立即放弃。
     RETRY_DELAYS = (10, 25)          # 首次失败后隔 10s、25s 各再试一次（共 3 次）
-    AUTH_MARKS = ("auth", "401", "403", "no key")
+    AUTH_MARKS = ("auth", "401", "403", "no key", "no cli")
 
     @classmethod
     def _auth_failure(cls, status: str) -> bool:
-        return any(k in status for k in cls.AUTH_MARKS)
+        low = status.lower()
+        return any(k in low for k in cls.AUTH_MARKS)
+
+    @classmethod
+    def _err_kind(cls, status: str) -> str:
+        low = status.lower()
+        if "no cli" in low:
+            return "nocli"
+        if cls._auth_failure(low):
+            return "auth"
+        return "net"
 
     def _fetch_with_retry(self, name: str, fetch, log):
         sn = {"ok": False}
@@ -289,8 +403,14 @@ class Dashboard:
     # 屏上保留最后一次成功的数字（时间冻结 + NET ERR 徽标），指数退避重试。
     def cycle(self, log) -> dict:
         ts = datetime.now().strftime("%H:%M")
+        if not self.key.startswith("dot_app_") or len(self.dev) < 6:
+            if self.force_next:
+                log("等待完成初始配置（请在「配置」窗口选择数据源并填写推送密钥）")
+            self.force_next = False
+            return {"ts": ts, "unconfigured": True}
         result = {"ts": ts}
         forced = self.force_next
+        pushed_any = False
         for name, key, fetch, render, key_field, png_name in self.tasks():
             st = self.stale[key]
             try:
@@ -298,25 +418,36 @@ class Dashboard:
                     continue          # 退避冷却中：不抓不推（停更帧已推过一次）
                 sn = self._fetch_with_retry(name, fetch, log)
                 status = str(sn.get("raw_status") or sn.get("status") or "?")
+                card_key = str(self.cfg.get(key_field, "")).strip()
                 if sn.get("ok"):
                     st.update(fails=0, next_try=0.0, pushed=False)
                     self.last_good[key] = {"sn": sn, "ts": ts}
                     self._save_last_good()
                     png = render(sn, ts)
                     (self.tmp / png_name).write_bytes(png)
-                    push = self.push_card(png, self.cfg[key_field])
+                    if _card_unfilled(card_key):
+                        log(f"{ts} {name}: 已生成预览（未绑定卡片，请在「配置」中获取绑定）  "
+                            f"{self._summary(name, sn)}")
+                        result[key] = {"ok": True, "pushed": False, "unmapped_card": True,
+                                       "sn": sn, "ts": ts}
+                        continue
+                    if pushed_any:
+                        time.sleep(1.5)  # 多卡推送拉开 1.5s，避开设备秒级限频
+                    push = self.push_card(png, card_key)
                     if push["ok"]:
+                        pushed_any = True
                         log(f"{ts} {name}: 已推送  {self._summary(name, sn)}")
-                        result[key] = {"ok": True, "sn": sn, "ts": ts}
-                        if key == "gpt":
-                            time.sleep(1.5)  # 双卡推送拉开 1.5s，避开设备秒级限频
+                        result[key] = {"ok": True, "pushed": True, "sn": sn, "ts": ts}
                     else:
                         log(f"{ts} {name}: 推送失败 HTTP {push['status']} {push['message']}")
+                        result[key] = {"ok": True, "pushed": False, "sn": sn, "ts": ts}
                 else:
                     st["fails"] += 1
                     st["next_try"] = time.time() + self._backoff_secs(key)
-                    err_kind = "auth" if self._auth_failure(status) else "net"
-                    badge = "AUTH ERR" if err_kind == "auth" else "NET ERR"
+                    err_kind = self._err_kind(status)
+                    badge = ("NO CLI" if err_kind == "nocli"
+                             else "AUTH ERR" if err_kind == "auth"
+                             else "NET ERR")
                     lg = self.last_good.get(key)
                     if lg and not st["pushed"]:
                         cached_sn = dict(lg["sn"])
@@ -324,13 +455,25 @@ class Dashboard:
                         cached_sn["err_kind"] = err_kind
                         png = render(cached_sn, lg["ts"])
                         (self.tmp / png_name).write_bytes(png)
-                        if self.push_card(png, self.cfg[key_field])["ok"]:
+                        if _card_unfilled(card_key):
+                            log(f"{ts} {name}: 抓取失败（{status}），本地预览保留 {lg['ts']} "
+                                f"的数据并标记 {badge}（未绑定卡片，跳过推送）")
+                            result[key] = {"ok": False, "stale": True, "unmapped_card": True,
+                                           "err_kind": err_kind, "sn": cached_sn, "ts": lg["ts"]}
+                            continue
+                        if pushed_any:
+                            time.sleep(1.5)
+                        if self.push_card(png, card_key)["ok"]:
+                            pushed_any = True
                             st["pushed"] = True
                             log(f"{ts} {name}: 抓取失败（{status}），屏上保留 {lg['ts']} "
                                 f"的数据并标记 {badge}，稍后自动重试")
                             result[key] = {"ok": False, "stale": True, "err_kind": err_kind,
                                            "sn": cached_sn, "ts": lg["ts"]}
                     else:
+                        if not lg:
+                            png = render(sn, ts)
+                            (self.tmp / png_name).write_bytes(png)
                         wait = int((st['next_try'] - time.time()) / 60)
                         log(f"{ts} {name}: 拉取失败（{status}），"
                             + (f"停更帧保持，" if st["pushed"] else "无历史快照，保留屏上旧图，")
@@ -348,14 +491,23 @@ class Dashboard:
     @staticmethod
     def _summary(name: str, sn: dict) -> str:
         bits = []
-        if sn.get("short_used_percent") is not None:
-            bits.append(f"5h 余 {100 - sn['short_used_percent']}%")
-        if sn.get("long_used_percent") is not None:
-            bits.append(f"Wk 余 {100 - sn['long_used_percent']}%")
+        if name == "Antigravity" and sn.get("rows"):
+            for r in sn["rows"][:3]:
+                u = r.get("used_percent")
+                if u is not None:
+                    bits.append(f"{r.get('label', '?')} 余 {max(0, 100 - int(u))}%")
+        else:
+            if sn.get("short_used_percent") is not None:
+                bits.append(f"5h 余 {100 - sn['short_used_percent']}%")
+            if sn.get("long_used_percent") is not None:
+                bits.append(f"Wk 余 {100 - sn['long_used_percent']}%")
         if name == "GLM":
             mcp = sn.get("mcp")
             if mcp and mcp.get("remaining") is not None:
                 bits.append(f"MCP {mcp['remaining']}")
+        elif name == "Antigravity":
+            if sn.get("credits") is not None:
+                bits.append(f"CR {sn['credits']}")
         return "  ".join(bits)
 
 
@@ -401,42 +553,47 @@ class Engine:
 
 # ── 使用说明 ─────────────────────────────────────────────────────────────────
 
-HELP_TEXT = """【四步完成配置】（推荐：主界面点「配置」，在窗口里填好并
-点「测试并保存」；以下说明字段与之一一对应）
+HELP_TEXT = """【配置步骤】（推荐：首次运行会自动弹出「配置」窗口，按需勾选并填好即可）
 
-① Dot 推送密钥  quote0_api_key
+① 选择要推送的数据源（用哪几家勾哪几家）
+   首次启动会按本机已检测到的环境智能预选，也可随时在「配置」窗口
+   顶部或主界面复选框中调整。
+
+② Dot 推送密钥  quote0_api_key
    手机 Dot. App → More → API Key → Create API Key
    （或网页 dot.mindreset.tech/panel → API Keys 页创建）
    密钥只显示一次，注意保存；以 dot_app_ 开头
 
-② 设备序列号  quote0_device_id
+③ 设备序列号  quote0_device_id
    Dot. App 的设备设置页可查（一串大写字母 + 数字）
 
-③ 两张卡片  card_gpt / card_glm
-   Dot. App → Content Studio → 在设备的播放列表里添加两张
-   「Image API」卡片（必须两张：分别显示 ChatGPT 和 GLM，
-   只加一张的话两块仪表盘会互相覆盖）
-   然后打开「配置」窗口，点「获取卡片并自动填入」即可——
-   卡片 key 在 App 界面看不到，官方获取途径是接口查询，
-   程序已代劳，无需手动填任何 key
+④ 循环卡片  card_gpt / card_glm / card_agy
+   Dot. App → Content Studio → 启用几个数据源就在设备播放列表里添加
+   几张「Image API」卡片（避免互相覆盖）
+   然后点「获取卡片并自动填入」即可——卡片 key 在 App 界面看不到，
+   程序会通过官方接口查询并自动填入。
 
-④ GLM 密钥  glm_api_key
-   智谱开放平台 open.bigmodel.cn 控制台里的 API Key
-
-【ChatGPT 卡还需要】
-   本机安装 Codex CLI 并登录一次：命令行运行 codex，按提示登录
-   （不想装 Codex 可临时填 codex_access_token 字段，约 10 天有效）
+⑤ 各数据源授权（仅已勾选项需要）
+   - GLM：纯 API 调用，填智谱开放平台 open.bigmodel.cn 的 API Key
+   - ChatGPT：只读本机 ~/.codex/auth.json（未登录/约 10 天闲置过期时，
+     在「配置」窗口点登录或终端跑一次 `codex` 即恢复；不想装 Codex 可取消勾选
+     或临时填 codex_access_token 字段）
+   - Google Antigravity：免填密钥！在「配置」窗口点「一键后台下载安装」
+     官方 CLI（约 318 MB，装于用户目录、免管理员、SHA-512 校验、支持断点续传）。
+     若本机已登录桌面版会自动免登就绪；否则点「打开窗口登录 Google」完成授权。
 
 【常见问题】
    401 / 身份验证失败   → key 填错，或复制时带了引号
+   NO CLI / AUTH ERR   → 打开「配置」窗口安装官方 CLI 或重新登录
    推送 404            → 卡片 key 不对，或播放列表里没加 Image API 卡片
    屏上时间戳一直不变   → 刷新间隔未到；点「立即刷新」试试
    改了 config.json    → 托盘图标右键退出程序，再重新打开
 
 【运行方式】
    双击 = 预览窗口；窗口的关闭按钮 = 最小化到托盘继续后台刷新
-   托盘图标右键 = 显示窗口 / 立即刷新 / 退出（真正退出只在这里）
-   开机自启：命令行运行  quote0-monitor.exe --install-autostart
+   托盘图标右键 = 显示窗口 / 立即刷新 / 开机自启 / 退出（真正退出只在这里）
+   开机自启：直接在「配置」窗口、主界面底部或托盘右键菜单勾选「开机自启」即可
+   （免命令行；命令行 --install-autostart / --uninstall-autostart 仍兼容保留）
 """
 
 
@@ -500,10 +657,12 @@ def _card_unfilled(val: str) -> bool:
 
 
 def auto_fill_cards(cfg: dict) -> str:
-    """密钥+设备号已填而卡片未填时：查接口自动分配并写回 config.json。
+    """密钥+设备号已填而存在未填卡片时：非破坏性地查接口补齐空位并写回 config.json。
 
-    分配规则：循环列表优先，第 1 张给 ChatGPT、第 2 张给 GLM（哪张对应
-    哪个仪表盘不影响功能，只决定两个显示位各显示谁）。"""
+    规则：
+    - 保留已存在的合法卡片绑定（绝不覆盖用户已绑好的 card_gpt / card_glm 等）；
+    - 未使用的卡片优先分给已启用但未绑卡的数据源，其次给未启用空位；
+    - 仅当设备总共只有 1 张卡且全部槽位为空时，才允许共享同一张卡并提醒。"""
     key, dev = cfg.get("quote0_api_key", ""), cfg.get("quote0_device_id", "")
     if not key.startswith("dot_app_") or len(dev) < 6:
         return ("自动填入跳过：quote0_api_key / quote0_device_id 还不是有效值，"
@@ -512,41 +671,90 @@ def auto_fill_cards(cfg: dict) -> str:
     keys = (cards.get("loop") or []) + (cards.get("fixed") or [])
     if not keys:
         return ("自动填入失败：设备上没有 Image API 卡片。\n"
-                "请先在 Dot. App 的 Content Studio 里添加（建议两张）。")
-    if len(keys) == 1:
-        cfg["card_gpt"] = cfg["card_glm"] = keys[0]
+                "请先在 Dot. App 的 Content Studio 里添加（建议按启用的数据源数量添加）。")
+
+    used = set()
+    for field, _flag, _label in PROVIDER_SLOTS:
+        cur = str(cfg.get(field, "")).strip()
+        if not _card_unfilled(cur):
+            used.add(cur)
+
+    unused = [k for k in keys if k not in used]
+    unfilled_enabled = [(f, fl, lb) for f, fl, lb in PROVIDER_SLOTS
+                        if cfg.get(fl, True) and _card_unfilled(str(cfg.get(f, "")).strip())]
+    unfilled_disabled = [(f, fl, lb) for f, fl, lb in PROVIDER_SLOTS
+                         if (not cfg.get(fl, True)) and _card_unfilled(str(cfg.get(f, "")).strip())]
+
+    assigned = []
+    if len(keys) == 1 and not used:
+        for field, _flag, _label in PROVIDER_SLOTS:
+            if cfg.get(_flag, True):
+                cfg[field] = keys[0]
+                assigned.append(f"{field} = {keys[0]}")
         save_config(cfg)
-        return ("注意：设备上只有 1 张 Image API 卡片，已把同一个 key 填入\n"
-                f"card_gpt 和 card_glm（{keys[0]}）。\n"
-                "两个仪表盘会在这张卡上轮流覆盖显示——建议再添加一张。")
-    cfg["card_gpt"], cfg["card_glm"] = keys[0], keys[1]
-    save_config(cfg)
-    msg = [f"已自动填入并写入 config.json：",
-           f"    card_gpt = {keys[0]}",
-           f"    card_glm = {keys[1]}"]
-    if len(keys) > 2:
-        msg.append(f"（另有 {len(keys) - 2} 张多余卡片被忽略：{'、'.join(keys[2:])}）")
-    return "\n".join(msg)
+        return ("注意：设备上只有 1 张 Image API 卡片，已把同一个 key 填入启用的槽位"
+                f"（{keys[0]}）。仪表盘会轮流覆盖显示——建议补加卡片。")
+
+    for field, _flag, _label in unfilled_enabled + unfilled_disabled:
+        if not unused:
+            break
+        pick = unused.pop(0)
+        cfg[field] = pick
+        assigned.append(f"{field} = {pick}")
+
+    if assigned:
+        save_config(cfg)
+
+    still_missing = [lb for f, fl, lb in PROVIDER_SLOTS
+                     if cfg.get(fl, True) and _card_unfilled(str(cfg.get(f, "")).strip())]
+    msg = []
+    if assigned:
+        msg.append("已自动补齐卡片并写入 config.json：")
+        msg.extend(f"    {line}" for line in assigned)
+    if still_missing:
+        msg.append(f"提示：设备现有 {len(keys)} 张 Image API 卡片，"
+                   f"{'、'.join(still_missing)} 尚未绑定；"
+                   "请去 Dot. App 补加卡片后在「配置」窗口获取填入。")
+    if unused:
+        msg.append(f"（另有 {len(unused)} 张多余卡片未使用：{'、'.join(unused)}）")
+    return "\n".join(msg) if msg else "所有卡片绑定已就绪。"
 
 
 # ── 配置窗口 ─────────────────────────────────────────────────────────────────
 
-def make_config_window(root, cfg: dict, log):
-    """配置窗口：三项粘贴字段 + 卡片获取/绑定 + 测试并保存（即存即生效）。"""
+def make_config_window(root, cfg: dict, log, mods: dict | None = None,
+                       on_saved=None, on_autostart_toggle=None,
+                       autostart_listeners: list | None = None):
+    """配置窗口：按需选择数据源 + 推送密钥 + Codex/Antigravity 本机环境引导 + 卡片绑定。"""
     import tkinter as tk
     from tkinter import ttk
 
     win = tk.Toplevel(root)
     win.title("配置")
-    # 不写死尺寸：内容自适应（Entry 长密钥较宽，固定小窗会裁掉右侧，
-    # 高 DPI 缩放的机器更明显）；可拖拽调整
     win.resizable(True, True)
     win.grab_set()                      # 模态：配置期间不与主窗口交叉操作
 
     body = tk.Frame(win)
     body.pack(fill="both", expand=True, padx=14, pady=10)
 
-    tk.Label(body, text="一、推送设置（从各官方 App 复制粘贴）",
+    # ── 一、选择要推送的数据源（用哪几家勾哪几家） ──────────────────────
+    tk.Label(body, text="一、选择要推送的数据源（用哪几家勾哪几家）",
+             font=("Microsoft YaHei", 10, "bold")).pack(anchor="w")
+
+    dlg_enable_vars = {
+        flag: tk.BooleanVar(value=bool(cfg.get(flag, True)))
+        for _, flag, _ in PROVIDER_SLOTS
+    }
+    toggle_row = tk.Frame(body)
+    toggle_row.pack(fill="x", pady=(2, 4))
+    for _cf, flag, label in PROVIDER_SLOTS:
+        tk.Checkbutton(toggle_row, text=label, variable=dlg_enable_vars[flag]).pack(
+            side="left", padx=(0, 14))
+    tk.Label(toggle_row, text="（未勾选项跳过校验与推送）", fg="#888",
+             font=("Microsoft YaHei", 8)).pack(side="left")
+
+    # ── 二、推送与各数据源设置 ───────────────────────────────────────────
+    tk.Label(body, text="\n二、推送与各数据源设置",
              font=("Microsoft YaHei", 10, "bold")).pack(anchor="w")
 
     def looks_real(v: str) -> bool:
@@ -556,7 +764,8 @@ def make_config_window(root, cfg: dict, log):
     def field_row(parent, label, initial, validate=None, secret=False):
         row = tk.Frame(parent)
         row.pack(fill="x", pady=3)
-        tk.Label(row, text=label, width=16, anchor="w").pack(side="left")
+        lbl_w = tk.Label(row, text=label, width=18, anchor="w")
+        lbl_w.pack(side="left")
         var = tk.StringVar(value=initial if looks_real(initial) else "")
         ent = tk.Entry(row, textvariable=var, width=44,
                        show="•" if secret else "")
@@ -566,48 +775,306 @@ def make_config_window(root, cfg: dict, log):
 
         def check(*_):
             if validate:
-                ok, _msg = validate(var.get().strip())
-                hint.config(text="✓" if var.get().strip() else "",
+                val = var.get().strip()
+                if not val:
+                    hint.config(text="", fg="#0a7d32")
+                    return
+                ok, _msg = validate(val)
+                hint.config(text="✓" if ok else "✗",
                             fg="#0a7d32" if ok else "#c22")
-                if var.get().strip() and not ok:
-                    hint.config(text="✗")
         var.trace_add("write", check)
         check()
-        return var
+        return var, lbl_w
 
     def v_dot(v):   return (v.startswith("dot_app_") and len(v) > 12, "以 dot_app_ 开头")
     def v_dev(v):   return (len(v) >= 6 and v.isascii(), "设备序列号")
     def v_glm(v):   return (len(v) >= 20 and "填" not in v and v.isascii(), "智谱 API Key")
 
-    var_key = field_row(body, "Quote/0 推送密钥", cfg.get("quote0_api_key", ""), v_dot, secret=True)
-    var_dev = field_row(body, "设备序列号", cfg.get("quote0_device_id", ""), v_dev)
-    var_glm = field_row(body, "GLM 密钥", cfg.get("glm_api_key", ""), v_glm, secret=True)
+    var_key, _ = field_row(body, "Quote/0 推送密钥", cfg.get("quote0_api_key", ""), v_dot, secret=True)
+    var_dev, _ = field_row(body, "设备序列号", cfg.get("quote0_device_id", ""), v_dev)
+    var_glm, lbl_glm = field_row(body, "GLM 密钥", cfg.get("glm_api_key", ""), v_glm, secret=True)
 
-    tk.Label(body, text="\n二、卡片绑定（需先填好上面三项）",
+    # ── ChatGPT (Codex) 本机凭证状态 ─────────────────────────────────────
+    codex_box = tk.Frame(body)
+    codex_box.pack(fill="x", pady=(6, 2))
+    tk.Label(codex_box, text="ChatGPT (Codex) 本机环境：",
+             font=("Microsoft YaHei", 9, "bold")).pack(anchor="w")
+    codex_state_lbl = tk.Label(codex_box, text="正在检测本机 Codex 登录凭证…",
+                               fg="#666", anchor="w", justify="left", wraplength=540)
+    codex_state_lbl.pack(anchor="w")
+    codex_btn_row = tk.Frame(codex_box)
+    codex_btn_row.pack(fill="x", pady=(2, 1))
+    btn_codex_login = tk.Button(codex_btn_row, text="打开终端登录 Codex")
+    btn_codex_recheck = tk.Button(codex_btn_row, text="重新检测")
+    codex_env_cache = {"state": "no_cli", "bin": None, "text": ""}
+
+    def _render_codex_state():
+        for b in (btn_codex_login, btn_codex_recheck):
+            b.pack_forget()
+        if not dlg_enable_vars["enable_gpt"].get():
+            codex_state_lbl.config(text="（未勾选 ChatGPT，跳过本机 Codex 检测）", fg="#888")
+            return
+        st = codex_env_cache.get("state")
+        txt = codex_env_cache.get("text") or ""
+        if st == "ready":
+            codex_state_lbl.config(text=txt, fg="#0a7d32")
+            btn_codex_recheck.pack(side="left")
+        elif st == "no_auth":
+            codex_state_lbl.config(text=txt, fg="#b80")
+            btn_codex_login.config(state="normal")
+            btn_codex_login.pack(side="left")
+            btn_codex_recheck.pack(side="left", padx=8)
+        else:
+            codex_state_lbl.config(text=txt, fg="#b80")
+            btn_codex_recheck.pack(side="left")
+
+    def _probe_codex():
+        codex_env_cache.update(probe_codex_env(cfg))
+        _render_codex_state()
+
+    def do_codex_login():
+        cbin = codex_env_cache.get("bin")
+        if not cbin:
+            return
+        btn_codex_login.config(state="disabled")
+        btn_codex_recheck.config(state="disabled")
+        codex_state_lbl.config(text="已弹出终端窗口，请按提示完成 Codex 登录…", fg="#666")
+        def run():
+            ok, msg = start_codex_login(cbin)
+            log(f"Codex 登录：{'成功' if ok else '未完成'} — {msg}")
+            def done():
+                if not win.winfo_exists():
+                    return
+                btn_codex_login.config(state="normal")
+                btn_codex_recheck.config(state="normal")
+                _probe_codex()
+                if not ok:
+                    codex_state_lbl.config(text=f"✗ {msg}", fg="#c22")
+            if win.winfo_exists():
+                win.after(0, done)
+        threading.Thread(target=run, daemon=True).start()
+
+    btn_codex_login.config(command=do_codex_login)
+    btn_codex_recheck.config(command=_probe_codex)
+
+    # ── Google Antigravity 环境（官方 CLI，免填密钥） ────────────────────
+    agy_mod = (mods or {}).get("agy")
+    agy_box = tk.Frame(body)
+    agy_box.pack(fill="x", pady=(6, 2))
+    tk.Label(agy_box, text="Google Antigravity 本机环境（官方 CLI，免填密钥）：",
+             font=("Microsoft YaHei", 9, "bold")).pack(anchor="w")
+    agy_state_lbl = tk.Label(agy_box, text="正在检测本机 Antigravity CLI 状态…",
+                             fg="#666", anchor="w", justify="left", wraplength=540)
+    agy_state_lbl.pack(anchor="w")
+
+    agy_btn_row = tk.Frame(agy_box)
+    agy_btn_row.pack(fill="x", pady=(2, 2))
+    btn_agy_install = tk.Button(agy_btn_row, text="一键后台下载安装")
+    btn_agy_login = tk.Button(agy_btn_row, text="打开窗口登录 Google")
+    btn_agy_recheck = tk.Button(agy_btn_row, text="重新检测")
+
+    agy_prog = ttk.Progressbar(agy_box, mode="determinate", maximum=100, length=420)
+    agy_prog_lbl = tk.Label(agy_box, text="", fg="#555", anchor="w")
+    agy_env_cache = {"state": "unknown", "version": ""}
+
+    def _hide_agy_prog():
+        agy_prog.pack_forget()
+        agy_prog_lbl.pack_forget()
+
+    def _show_agy_prog():
+        if not agy_prog.winfo_ismapped():
+            agy_prog.pack(fill="x", pady=(3, 1))
+            agy_prog_lbl.pack(anchor="w")
+
+    def _render_agy_state(env: dict):
+        agy_env_cache.update(env)
+        for b in (btn_agy_install, btn_agy_login, btn_agy_recheck):
+            b.pack_forget()
+        if not dlg_enable_vars["enable_agy"].get():
+            agy_state_lbl.config(text="（未勾选 Antigravity，跳过本机 CLI 检测）", fg="#888")
+            _hide_agy_prog()
+            return
+        state_name = env.get("state")
+        if state_name == "ready":
+            ver = env.get("version") or "已安装"
+            agy_state_lbl.config(text=f"✓ Antigravity CLI 已就绪（{ver}）", fg="#0a7d32")
+            btn_agy_recheck.pack(side="left")
+            btn_agy_login.config(text="切换账号", state="normal")
+            btn_agy_login.pack(side="left", padx=8)
+            _hide_agy_prog()
+        elif state_name == "no_auth":
+            agy_state_lbl.config(text="⚠ CLI 已安装，需在弹出窗口/浏览器登录一次 Google 账号", fg="#b80")
+            btn_agy_login.config(text="打开窗口登录 Google", state="normal")
+            btn_agy_login.pack(side="left")
+            btn_agy_recheck.pack(side="left", padx=8)
+            _hide_agy_prog()
+        else:
+            agy_state_lbl.config(
+                text="⚠ 未检测到官方 CLI 组件（约 318 MB，装于用户目录；若本机已登录桌面版，装完自动免登就绪）",
+                fg="#b80")
+            btn_agy_install.config(state="normal")
+            btn_agy_install.pack(side="left")
+            btn_agy_recheck.pack(side="left", padx=8)
+
+    def _probe_agy_async(trigger_refresh_if_ready: bool = False):
+        if not dlg_enable_vars["enable_agy"].get():
+            _render_agy_state(agy_env_cache)
+            return
+        if agy_mod is None:
+            agy_state_lbl.config(text="✗ Antigravity 模块未加载", fg="#c22")
+            return
+        with _AGY_DL["lock"]:
+            downloading = _AGY_DL["running"]
+        if downloading:
+            _poll_agy_download()
+            return
+        agy_state_lbl.config(text="正在检测本机 Antigravity CLI 状态…", fg="#666")
+        def run():
+            env = agy_mod.probe_environment()
+            def done():
+                if not win.winfo_exists():
+                    return
+                _render_agy_state(env)
+                if trigger_refresh_if_ready and env.get("state") == "ready" and on_saved:
+                    on_saved()
+            if win.winfo_exists():
+                win.after(0, done)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _poll_agy_download():
+        if not win.winfo_exists():
+            return
+        with _AGY_DL["lock"]:
+            running = _AGY_DL["running"]
+            done_b = _AGY_DL["done"]
+            total_b = _AGY_DL["total"]
+            err = _AGY_DL["error"]
+            finished = _AGY_DL["finished"]
+
+        if running:
+            btn_agy_install.config(state="disabled")
+            btn_agy_recheck.config(state="disabled")
+            if not btn_agy_install.winfo_ismapped():
+                btn_agy_install.pack(side="left")
+            agy_state_lbl.config(text="正在后台下载官方 Antigravity CLI（不影响其他卡片刷新）…", fg="#666")
+            _show_agy_prog()
+            if total_b > 0:
+                pct = min(100.0, done_b * 100.0 / total_b)
+                agy_prog["mode"] = "determinate"
+                agy_prog["value"] = pct
+                agy_prog_lbl.config(
+                    text=f"正在下载官方 CLI: {done_b / (1024 * 1024):.1f} / {total_b / (1024 * 1024):.1f} MB ({pct:.0f}%)…",
+                    fg="#555")
+            else:
+                agy_prog_lbl.config(
+                    text=f"正在连接官方下载源… ({done_b / (1024 * 1024):.1f} MB)", fg="#555")
+            win.after(250, _poll_agy_download)
+            return
+
+        btn_agy_install.config(state="normal")
+        btn_agy_recheck.config(state="normal")
+        if err:
+            agy_prog["value"] = 0
+            agy_prog_lbl.config(text=f"✗ 下载/校验失败：{err}", fg="#c22")
+            _probe_agy_async()
+        elif finished:
+            agy_prog["value"] = 100
+            agy_prog_lbl.config(text="✓ 官方 CLI 安装与 SHA-512 校验完成", fg="#0a7d32")
+            _probe_agy_async(trigger_refresh_if_ready=True)
+
+    def do_agy_install():
+        if agy_mod is None:
+            return
+        with _AGY_DL["lock"]:
+            if _AGY_DL["running"]:
+                return
+            _AGY_DL.update(running=True, done=0, total=0, error="", finished=False)
+        log("开始后台下载官方 Antigravity CLI…")
+        def progress_cb(done_b, total_b):
+            with _AGY_DL["lock"]:
+                _AGY_DL["done"] = done_b
+                _AGY_DL["total"] = total_b
+        def run():
+            try:
+                path = agy_mod.install_cli(progress_cb=progress_cb)
+                with _AGY_DL["lock"]:
+                    _AGY_DL.update(running=False, finished=True, error="")
+                log(f"官方 Antigravity CLI 已安装：{path}")
+            except Exception as e:
+                with _AGY_DL["lock"]:
+                    _AGY_DL.update(running=False, finished=False, error=str(e)[:160])
+                log(f"Antigravity CLI 安装失败：{e}")
+        threading.Thread(target=run, daemon=True).start()
+        _poll_agy_download()
+
+    def do_agy_login():
+        if agy_mod is None:
+            return
+        btn_agy_login.config(state="disabled")
+        btn_agy_recheck.config(state="disabled")
+        agy_state_lbl.config(text="已弹出官方登录窗口，请在窗口/浏览器中完成 Google 授权…", fg="#666")
+        def run():
+            ok, msg = agy_mod.start_browser_login()
+            log(f"Antigravity Google 登录：{'成功' if ok else '未完成'} — {msg}")
+            def done():
+                if not win.winfo_exists():
+                    return
+                btn_agy_login.config(state="normal")
+                btn_agy_recheck.config(state="normal")
+                if not ok:
+                    agy_state_lbl.config(text=f"✗ {msg}", fg="#c22")
+                _probe_agy_async(trigger_refresh_if_ready=ok)
+            if win.winfo_exists():
+                win.after(0, done)
+        threading.Thread(target=run, daemon=True).start()
+
+    btn_agy_install.config(command=do_agy_install)
+    btn_agy_login.config(command=do_agy_login)
+    btn_agy_recheck.config(command=lambda: _probe_agy_async(trigger_refresh_if_ready=True))
+
+    def _on_toggle_change(*_):
+        glm_on = bool(dlg_enable_vars["enable_glm"].get())
+        lbl_glm.config(text="GLM 密钥" if glm_on else "GLM 密钥 (未启用)")
+        _render_codex_state()
+        if dlg_enable_vars["enable_agy"].get() and agy_env_cache.get("state") == "unknown":
+            _probe_agy_async()
+        else:
+            _render_agy_state(agy_env_cache)
+
+    for var in dlg_enable_vars.values():
+        var.trace_add("write", _on_toggle_change)
+
+    lbl_glm.config(text="GLM 密钥" if dlg_enable_vars["enable_glm"].get() else "GLM 密钥 (未启用)")
+    _probe_codex()
+    _probe_agy_async()
+
+    # ── 三、卡片绑定（按勾选的数据源数量在 Dot. App 添加 Image API 卡片） ──
+    tk.Label(body, text="\n三、卡片绑定（按上方勾选的数据源数量在 Dot. App 添加 Image API 卡片）",
              font=("Microsoft YaHei", 10, "bold")).pack(anchor="w")
 
     card_row = tk.Frame(body)
     card_row.pack(fill="x", pady=2)
     btn_fetch = tk.Button(card_row, text="获取卡片并自动填入")
     btn_fetch.pack(side="left")
-    fetch_state = tk.Label(card_row, text="", fg="#666")
+    fetch_state = tk.Label(card_row, text="", fg="#666", wraplength=380, justify="left")
     fetch_state.pack(side="left", padx=8)
 
-    combo_row = tk.Frame(body)
-    combo_row.pack(fill="x", pady=2)
-    tk.Label(combo_row, text="ChatGPT 卡片", width=14).pack(side="left")
-    var_cg = tk.StringVar(value=cfg.get("card_gpt", ""))
-    cb_g = ttk.Combobox(combo_row, textvariable=var_cg, width=30)
-    cb_g.pack(side="left", padx=(0, 10))
-    tk.Label(combo_row, text="GLM 卡片").pack(side="left")
-    var_cl = tk.StringVar(value=cfg.get("card_glm", ""))
-    cb_l = ttk.Combobox(combo_row, textvariable=var_cl, width=30)
-    cb_l.pack(side="left")
+    card_vars = {}
+    card_cbs = {}
+    for field, _flag, label in PROVIDER_SLOTS:
+        row = tk.Frame(body)
+        row.pack(fill="x", pady=2)
+        tk.Label(row, text=f"{label} 卡片", width=18, anchor="w").pack(side="left")
+        v = tk.StringVar(value=cfg.get(field, ""))
+        cb = ttk.Combobox(row, textvariable=v, width=40)
+        cb.pack(side="left", fill="x", expand=True)
+        card_vars[field] = v
+        card_cbs[field] = cb
 
-    result = tk.Label(body, text="", fg="#0a7d32", wraplength=520, justify="left")
+    result = tk.Label(body, text="", fg="#0a7d32", wraplength=540, justify="left")
     result.pack(anchor="w", pady=(6, 0))
 
-    tk.Label(body, text="高级字段（Codex token / 团队版 org·project）仍需手动编辑"
+    tk.Label(body, text="高级字段（Codex token / 团队版 org·project / agy_bin）仍需手动编辑"
                         " config.json，见「使用说明」",
              fg="#999", font=("Microsoft YaHei", 8)).pack(anchor="w", pady=(4, 0))
 
@@ -628,16 +1095,52 @@ def make_config_window(root, cfg: dict, log):
                     fetch_state.config(text="✗ " + msg, fg="#c22")
                     return
                 values = keys or []
-                cb_g["values"] = values
-                cb_l["values"] = values
-                if len(values) >= 2:
-                    var_cg.set(values[0]); var_cl.set(values[1])
-                    fetch_state.config(text=f"✓ 找到 {len(values)} 张卡片，已自动分配（可下拉交换）", fg="#0a7d32")
-                elif len(values) == 1:
-                    var_cg.set(values[0]); var_cl.set(values[0])
-                    fetch_state.config(text="⚠ 只有 1 张卡，两个仪表盘会轮流覆盖——建议再加一张", fg="#b80")
-                else:
+                for cb in card_cbs.values():
+                    cb["values"] = values
+                if not values:
                     fetch_state.config(text="⚠ 连接成功但没有 Image API 卡片，去 App 添加后再获取", fg="#b80")
+                    return
+
+                is_on = lambda fl: bool(dlg_enable_vars[fl].get())
+                valid_set = set(values)
+                kept = set()
+                # 优先保留当前已勾选数据源的合法绑定（释放已取消勾选项占用的卡片）
+                for field, fl, _lbl in PROVIDER_SLOTS:
+                    if not is_on(fl):
+                        continue
+                    cur = card_vars[field].get().strip()
+                    if cur in valid_set and cur not in kept:
+                        kept.add(cur)
+                    elif cur and cur not in valid_set:
+                        card_vars[field].set("")
+
+                unused = [k for k in values if k not in kept]
+                for field, fl, _lbl in PROVIDER_SLOTS:
+                    if is_on(fl) and not card_vars[field].get().strip():
+                        if not unused:
+                            break
+                        card_vars[field].set(unused.pop(0))
+
+                # 未勾选项若原本绑着未被占用的合法卡则保留，否则清空避免重复冲突
+                for field, fl, _lbl in PROVIDER_SLOTS:
+                    if is_on(fl):
+                        continue
+                    cur = card_vars[field].get().strip()
+                    if cur in unused:
+                        unused.remove(cur)
+                    elif cur:
+                        card_vars[field].set("")
+
+                enabled_count = sum(1 for _, fl, _ in PROVIDER_SLOTS if is_on(fl))
+                if len(values) < enabled_count:
+                    fetch_state.config(
+                        text=f"⚠ 找到 {len(values)} 张卡片，当前勾选了 {enabled_count} 个数据源；"
+                             "请去 Dot. App 补加 Image API 卡片",
+                        fg="#b80")
+                else:
+                    fetch_state.config(
+                        text=f"✓ 找到 {len(values)} 张卡片，已优先分配给勾选项（可下拉调整）",
+                        fg="#0a7d32")
             if win.winfo_exists():
                 win.after(0, done)
         threading.Thread(target=run, daemon=True).start()
@@ -645,41 +1148,114 @@ def make_config_window(root, cfg: dict, log):
     btn_fetch.config(command=do_fetch)
 
     def do_save():
+        if not any(v.get() for v in dlg_enable_vars.values()):
+            result.config(text="✗ 请至少勾选一个要推送的数据源", fg="#c22")
+            return
         key, dev, glm = var_key.get().strip(), var_dev.get().strip(), var_glm.get().strip()
         if not (v_dot(key)[0] and v_dev(dev)[0]):
             result.config(text="✗ 推送密钥或设备序列号格式不对，请按提示修正", fg="#c22")
             return
-        if not v_glm(glm)[0]:
-            result.config(text="✗ GLM 密钥格式不对（是否复制完整？带了引号？）", fg="#c22")
+        glm_on = bool(dlg_enable_vars["enable_glm"].get())
+        if (glm_on or glm) and not v_glm(glm)[0]:
+            result.config(text="✗ GLM 已勾选，请填写真实 GLM 密钥（或取消上方 GLM 勾选）", fg="#c22")
             return
         result.config(text="测试中…", fg="#666")
 
         def run():
-            ok, msg, cards = probe_device(key, dev)
-            keys = ((cards or {}).get("loop") or []) + ((cards or {}).get("fixed") or [])
+            ok, msg, _cards = probe_device(key, dev)
             def done():
                 if not ok:
                     result.config(text="✗ " + msg, fg="#c22")
                     return
+                for _cf, fl, _lb in PROVIDER_SLOTS:
+                    cfg[fl] = bool(dlg_enable_vars[fl].get())
                 cfg["quote0_api_key"], cfg["quote0_device_id"] = key, dev
                 cfg["glm_api_key"] = glm
-                cg, cl = var_cg.get().strip(), var_cl.get().strip()
-                if cg: cfg["card_gpt"] = cg
-                if cl: cfg["card_glm"] = cl
+                os.environ["GLM_API_KEY"] = glm
+                if mods and "glm" in mods:
+                    mods["glm"].GLM_API_KEY = glm
+                for field, _flag, _lbl in PROVIDER_SLOTS:
+                    cfg[field] = card_vars[field].get().strip()
                 save_config(cfg)          # 即存即生效：推送每轮都读当前配置
                 log("配置已保存（配置窗口）")
+                missing = [lb for f, fl, lb in PROVIDER_SLOTS
+                           if cfg.get(fl, True) and _card_unfilled(str(cfg.get(f, "")).strip())]
                 bits = ["✓ 连接成功，配置已保存并立即生效"]
-                if not cg or not cl:
-                    bits.append("（卡片未绑定：点「获取卡片并自动填入」）")
+                if missing:
+                    bits.append(f"（{'、'.join(missing)} 尚未绑卡：点「获取卡片并自动填入」）")
                 result.config(text="  ".join(bits), fg="#0a7d32")
+                if on_saved:
+                    on_saved()
             if win.winfo_exists():
                 win.after(0, done)
         threading.Thread(target=run, daemon=True).start()
 
+    # ── 四、系统运行设置 ──────────────────────────────────────────────────
+    tk.Label(body, text="\n四、系统运行设置",
+             font=("Microsoft YaHei", 10, "bold")).pack(anchor="w")
+
+    auto_row = tk.Frame(body)
+    auto_row.pack(fill="x", pady=2)
+    dlg_auto_var = tk.BooleanVar(value=is_autostart_enabled())
+    chk_auto = tk.Checkbutton(
+        auto_row,
+        text="开机自动启动（登录 Windows 后静默驻留右下角托盘后台刷新）",
+        variable=dlg_auto_var,
+    )
+    chk_auto.pack(side="left")
+    auto_hint = tk.Label(
+        auto_row,
+        text="✓ 已开启" if dlg_auto_var.get() else "未开启",
+        fg="#0a7d32" if dlg_auto_var.get() else "#888",
+    )
+    auto_hint.pack(side="left", padx=8)
+
+    def _sync_dlg_auto(enabled: bool):
+        if not win.winfo_exists():
+            return
+        dlg_auto_var.set(bool(enabled))
+        chk_auto.config(state="normal")
+        auto_hint.config(
+            text="✓ 已开启" if enabled else "未开启",
+            fg="#0a7d32" if enabled else "#888",
+        )
+
+    if autostart_listeners is not None:
+        autostart_listeners.append(_sync_dlg_auto)
+
+        def _cleanup_auto_listener(evt=None):
+            if evt is None or evt.widget is win:
+                if _sync_dlg_auto in autostart_listeners:
+                    autostart_listeners.remove(_sync_dlg_auto)
+
+        win.bind("<Destroy>", _cleanup_auto_listener, add="+")
+
+    def do_toggle_auto():
+        want = bool(dlg_auto_var.get())
+        chk_auto.config(state="disabled")
+        auto_hint.config(text="设置中…", fg="#666")
+        if on_autostart_toggle is not None:
+            on_autostart_toggle(want, lambda _ok, actual, _msg: _sync_dlg_auto(actual))
+            return
+
+        def run():
+            ok, msg = set_autostart(want)
+            actual = is_autostart_enabled()
+            log(msg)
+            def done():
+                _sync_dlg_auto(actual)
+                if not ok:
+                    auto_hint.config(text="✗ 设置失败", fg="#c22")
+            if win.winfo_exists():
+                win.after(0, done)
+        threading.Thread(target=run, daemon=True).start()
+
+    chk_auto.config(command=do_toggle_auto)
+
     btns = tk.Frame(body)
     btns.pack(fill="x", pady=(10, 0))
     tk.Button(btns, text="测试并保存", command=do_save).pack(side="left")
-    tk.Button(btns, text="取消", command=win.destroy).pack(side="left", padx=8)
+    tk.Button(btns, text="关闭", command=win.destroy).pack(side="left", padx=8)
 
     return win
 
@@ -691,22 +1267,34 @@ def _fmt(name: str, entry: dict | None) -> str:
         return "拉取失败/未配置"
     head = None
     if entry.get("stale"):
-        why = "密钥/登录失效" if entry.get("err_kind") == "auth" else "网络错误"
+        ek = entry.get("err_kind")
+        why = "缺少 CLI 组件" if ek == "nocli" else ("密钥/登录失效" if ek == "auth" else "网络错误")
         head = f"⚠ {why}，显示 {entry.get('ts', '?')} 的快照"
     elif not entry.get("ok"):
         return "拉取失败/未配置"
     sn = entry.get("sn") or {}
     lines = []
-    if sn.get("short_used_percent") is not None:
-        lines.append(f"{sn.get('short_label', '5h'):4s} 已用 {sn['short_used_percent']}%   重置 {sn.get('short_reset', '?')}")
-    if sn.get("long_used_percent") is not None:
-        lines.append(f"{sn.get('long_label', 'Wk'):4s} 已用 {sn['long_used_percent']}%   重置 {sn.get('long_reset', '?')}")
+    if name == "Antigravity" and sn.get("rows"):
+        for r in sn["rows"][:3]:
+            u = r.get("used_percent")
+            if u is not None:
+                lines.append(f"{r.get('label', '?'):4s} 已用 {u}%   重置 {r.get('reset', '?')}")
+    else:
+        if sn.get("short_used_percent") is not None:
+            lines.append(f"{sn.get('short_label', '5h'):4s} 已用 {sn['short_used_percent']}%   重置 {sn.get('short_reset', '?')}")
+        if sn.get("long_used_percent") is not None:
+            lines.append(f"{sn.get('long_label', 'Wk'):4s} 已用 {sn['long_used_percent']}%   重置 {sn.get('long_reset', '?')}")
     if name == "ChatGPT":
         lines.append(f"重置额度包 {sn.get('resets_available')}")
-    else:
+    elif name == "GLM":
         mcp = sn.get("mcp")
         if mcp:
             lines.append(f"MCP 剩余 {mcp.get('remaining')}/{mcp.get('total')}  重置 {mcp.get('reset')}")
+    elif name == "Antigravity":
+        if sn.get("credits") is not None:
+            lines.append(f"AI 积分剩余 {sn['credits']}")
+    if entry.get("unmapped_card"):
+        lines.append("（未绑定卡片，仅本地预览）")
     return (head + "\n" if head else "") + "\n".join(lines)
 
 
@@ -723,7 +1311,22 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
     log_file = dash.tmp / "monitor.log"
 
     log_lines: list[str] = []
-    state = {"photo": {}, "panels": {}}
+    state = {
+        "photo": {},
+        "panels": {},
+        "check_vars": {},
+        "autostart_var": tk.BooleanVar(value=is_autostart_enabled()),
+        "autostart_busy": False,
+        "autostart_listeners": [],
+    }
+
+    def _flush_log_ui():
+        if "text" in state and state["text"].winfo_exists():
+            t = state["text"]
+            t.config(state="normal")
+            t.delete("1.0", "end")
+            t.insert("1.0", "\n".join(log_lines[-12:]))
+            t.config(state="disabled")
 
     def log(msg: str):
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -732,15 +1335,17 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
         del log_lines[:-200]
         with open(log_file, "a", encoding="utf-8") as f:   # 托盘模式下也留痕
             f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
-        if "text" in state and state["text"].winfo_exists():
-            t = state["text"]
-            t.config(state="normal")
-            t.delete("1.0", "end")
-            t.insert("1.0", "\n".join(log_lines[-12:]))
-            t.config(state="disabled")
+        if threading.current_thread() is threading.main_thread():
+            _flush_log_ui()
+        else:
+            try:
+                root.after(0, _flush_log_ui)
+            except Exception:
+                pass
 
-    # 密钥/设备号已填而卡片未填 → 自动查接口填卡（官方获取 taskKey 的唯一途径）
-    if _card_unfilled(cfg.get("card_gpt", "")) or _card_unfilled(cfg.get("card_glm", "")):
+    # 密钥/设备号已填而有启用的卡片未填 → 非破坏性自动查接口补卡
+    if any(cfg.get(fl, True) and _card_unfilled(str(cfg.get(f, "")).strip())
+           for f, fl, _ in PROVIDER_SLOTS):
         log(auto_fill_cards(cfg))
 
     engine = Engine(dash, cfg.get("interval_minutes", 5), log)
@@ -754,12 +1359,15 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
         state["panels"].clear()
         tasks = dash.tasks()
         if not tasks:
-            tk.Label(state["top"], text="两个 provider 都被关闭了", fg="#a00").pack(padx=20, pady=20)
+            tk.Label(state["top"], text="所有 provider 都被关闭了", fg="#a00").pack(padx=20, pady=20)
             return
-        for col, (name, key, *_rest, png_name) in enumerate(
-                [(t[0], t[1], t[5]) for t in tasks]):
+        use_two_rows = (len(tasks) == 3 and root.winfo_screenwidth() < 1180)
+        for col, (name, key, _fetch, _render, _kf, png_name) in enumerate(tasks):
             panel = tk.LabelFrame(state["top"], text=name)
-            panel.grid(row=0, column=col, padx=8)
+            if use_two_rows:
+                panel.grid(row=col // 2, column=col % 2, padx=8, pady=4, sticky="n")
+            else:
+                panel.grid(row=0, column=col, padx=8, sticky="n")
             img_label = tk.Label(panel)
             img_label.pack(padx=6, pady=6)
             info = tk.Label(panel, text="等待首次刷新…", justify="left",
@@ -804,13 +1412,18 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
             png = dash.tmp / png_name
             if png.exists():
                 _show_image(img_label, png)
-            sn = (result or {}).get(key) or {}
-            info.config(text=_fmt("ChatGPT" if key == "gpt" else "GLM",
+            info.config(text=_fmt(PROVIDER_NAMES.get(key, key),
                                   (result or {}).get(key)))
         if root.winfo_ismapped():
             fit_window()
 
-    engine.on_cycle = on_cycle
+    def on_cycle_threadsafe(result):
+        try:
+            root.after(0, lambda r=result: on_cycle(r))
+        except Exception:
+            pass
+
+    engine.on_cycle = on_cycle_threadsafe
 
     text = tk.Text(root, height=8, width=86, font=("Consolas", 9),
                    state="disabled", bg="#f4f4f4")
@@ -842,8 +1455,64 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
         txt.config(state="disabled")
         tk.Button(win, text="关闭", command=win.destroy).pack(pady=(0, 8))
 
+    def apply_autostart_async(want: bool, done_cb=None):
+        if state["autostart_busy"]:
+            actual = is_autostart_enabled()
+            state["autostart_var"].set(actual)
+            if done_cb:
+                done_cb(False, actual, "正在处理上一次切换，请稍候")
+            return
+        state["autostart_busy"] = True
+
+        def run():
+            ok, msg = set_autostart(want)
+
+            def done():
+                state["autostart_busy"] = False
+                actual = is_autostart_enabled()
+                state["autostart_var"].set(actual)
+                if tray["icon"] is not None:
+                    try:
+                        tray["icon"].update_menu()
+                    except Exception:
+                        pass
+                for fn in list(state["autostart_listeners"]):
+                    try:
+                        fn(actual)
+                    except Exception:
+                        if fn in state["autostart_listeners"]:
+                            state["autostart_listeners"].remove(fn)
+                log(msg)
+                if done_cb:
+                    done_cb(ok, actual, msg)
+                if not ok:
+                    messagebox.showerror("开机自启设置失败", msg)
+
+            try:
+                root.after(0, done)
+            except Exception:
+                state["autostart_busy"] = False
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_config_saved():
+        for _cf, fl, _lb in PROVIDER_SLOTS:
+            if fl in state["check_vars"]:
+                state["check_vars"][fl].set(bool(cfg.get(fl, True)))
+        build_panels()
+        fit_window()
+        engine.refresh_now()
+
     def show_config():
-        make_config_window(root, cfg, log)
+        make_config_window(
+            root,
+            cfg,
+            log,
+            mods=dash.mods,
+            on_saved=_on_config_saved,
+            on_autostart_toggle=apply_autostart_async,
+            autostart_listeners=state["autostart_listeners"],
+        )
 
     tk.Button(bar, text="立即刷新", command=engine.refresh_now).pack(side="left", padx=3)
     tk.Button(bar, text="暂停/继续",
@@ -867,17 +1536,27 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
 
     def provider_toggle(field: str, name: str):
         def _toggle():
-            cfg[field] = not cfg.get(field, True)
+            cfg[field] = bool(state["check_vars"][field].get())
             save_config(cfg)
             build_panels()
             fit_window()
             log(f"{name} 已{'启用' if cfg[field] else '停用'}（已写入 config.json）")
         return _toggle
 
-    tk.Checkbutton(bar, text="ChatGPT", variable=tk.BooleanVar(value=cfg.get("enable_gpt", True)),
-                   command=provider_toggle("enable_gpt", "ChatGPT")).pack(side="left", padx=(18, 2))
-    tk.Checkbutton(bar, text="GLM", variable=tk.BooleanVar(value=cfg.get("enable_glm", True)),
-                   command=provider_toggle("enable_glm", "GLM")).pack(side="left", padx=2)
+    for idx, (_card_f, flag, label) in enumerate(PROVIDER_SLOTS):
+        var = tk.BooleanVar(value=bool(cfg.get(flag, True)))
+        state["check_vars"][flag] = var
+        tk.Checkbutton(bar, text=label, variable=var,
+                       command=provider_toggle(flag, label)).pack(
+            side="left", padx=(14 if idx == 0 else 2, 2))
+
+    tk.Label(bar, text="|", fg="#bbb").pack(side="left", padx=(8, 4))
+    tk.Checkbutton(
+        bar,
+        text="开机自启",
+        variable=state["autostart_var"],
+        command=lambda: apply_autostart_async(bool(state["autostart_var"].get())),
+    ).pack(side="left", padx=2)
 
     tk.Button(bar, text="使用说明", command=show_help).pack(side="right", padx=3)
     tk.Button(bar, text="配置", command=show_config).pack(side="right", padx=3)
@@ -932,6 +1611,11 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
             menu=Menu(
                 MenuItem("显示窗口", lambda *_: root.after(0, show_window), default=True),
                 MenuItem("立即刷新", lambda *_: root.after(0, engine.refresh_now)),
+                MenuItem(
+                    "开机自启",
+                    lambda *_: root.after(0, lambda: apply_autostart_async(not is_autostart_enabled())),
+                    checked=lambda *_: is_autostart_enabled(),
+                ),
                 Menu.SEPARATOR,
                 MenuItem("退出", lambda *_: root.after(0, real_quit)),
             ))
@@ -947,6 +1631,7 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
     build_panels()
     fit_window()
     engine.start()
+    threading.Thread(target=repair_autostart_if_moved, args=(log,), daemon=True).start()
     tick()
     if auto_open_config:
         log("检测到首次运行（配置还是模板）——已打开配置窗口，填好并「测试并保存」即可开始")
@@ -957,38 +1642,138 @@ def run_ui(dash: Dashboard, cfg: dict, start_hidden: bool = False,
 # ── 开机自启（当前用户启动文件夹的快捷方式，静默模式） ────────────────────────
 
 def autostart_shortcut() -> Path:
-    startup = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup"
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    startup = Path(appdata) / "Microsoft/Windows/Start Menu/Programs/Startup"
     return startup / "quote0-monitor.lnk"
 
 
-def install_autostart():
+def _expected_autostart_command() -> tuple[str, str, str]:
     if _FROZEN:
-        target, args = sys.executable, "--silent"
-    else:
-        pythonw = Path(sys.executable).with_name("pythonw.exe")
-        if not pythonw.exists():
-            pythonw = Path(sys.executable)      # 非 CPython 时退回当前解释器
-        target = str(pythonw)
-        args = f'"{HERE / "monitor.py"}" --silent'
-    ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');"
-          "$s.TargetPath='{}';$s.Arguments='{}';$s.WorkingDirectory='{}';"
-          "$s.Description='Quote/0 usage monitor (silent)';$s.Save()").format(
-        autostart_shortcut(), target, args, HERE)
-    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"创建快捷方式失败: {r.stderr.strip()}")
-    print(f"开机自启已安装: {autostart_shortcut()}")
-    print(f"  目标: {target} {args}")
+        return sys.executable, "--silent", str(HERE)
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.exists():
+        pythonw = Path(sys.executable)      # 非 CPython 时退回当前解释器
+    return str(pythonw), f'"{HERE / "monitor.py"}" --silent', str(HERE)
+
+
+def is_autostart_enabled(lnk_path: Path | None = None) -> bool:
+    return (lnk_path or autostart_shortcut()).is_file()
+
+
+def _ps_no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def inspect_autostart_lnk(lnk_path: Path | None = None) -> dict:
+    lnk = lnk_path or autostart_shortcut()
+    if not lnk.is_file():
+        return {"exists": False}
+    if os.name != "nt":
+        return {"exists": True, "target": ""}
+    ps = (
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:Q0_LNK);"
+        "@{target=$s.TargetPath;args=$s.Arguments;workdir=$s.WorkingDirectory}"
+        "|ConvertTo-Json -Compress"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            shell=False,
+            creationflags=_ps_no_window_flags(),
+            env={**os.environ, "Q0_LNK": str(lnk)},
+        )
+        if r.returncode == 0 and (r.stdout or "").strip():
+            data = json.loads(r.stdout.strip())
+            if isinstance(data, dict):
+                return {"exists": True, **data}
+    except Exception:
+        pass
+    return {"exists": True, "target": ""}
+
+
+def set_autostart(enable: bool, lnk_path: Path | None = None) -> tuple[bool, str]:
+    lnk = lnk_path or autostart_shortcut()
+    if not enable:
+        try:
+            if lnk.exists():
+                lnk.unlink()
+        except OSError as e:
+            return False, f"关闭开机自启失败：{e}"
+        return True, "开机自启已关闭"
+
+    if os.name != "nt":
+        return False, "开机自启仅支持 Windows"
+    try:
+        lnk.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return False, f"无法访问启动目录：{e}"
+
+    target, args, workdir = _expected_autostart_command()
+    ps = (
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:Q0_LNK);"
+        "$s.TargetPath=$env:Q0_TARGET;"
+        "$s.Arguments=$env:Q0_ARGS;"
+        "$s.WorkingDirectory=$env:Q0_WD;"
+        "$s.Description='Quote/0 usage monitor (silent)';"
+        "$s.Save()"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            shell=False,
+            creationflags=_ps_no_window_flags(),
+            env={
+                **os.environ,
+                "Q0_LNK": str(lnk),
+                "Q0_TARGET": target,
+                "Q0_ARGS": args,
+                "Q0_WD": workdir,
+            },
+        )
+    except Exception as e:
+        return False, f"创建启动快捷方式失败：{e}"
+    if r.returncode != 0 or not lnk.is_file():
+        detail = (r.stderr or r.stdout or "").strip()[:160]
+        return False, f"创建启动快捷方式失败：{detail or '未知错误'}"
+    return True, f"开机自启已开启（静默托盘模式：{target}）"
+
+
+def repair_autostart_if_moved(log, lnk_path: Path | None = None) -> None:
+    if not is_autostart_enabled(lnk_path):
+        return
+    info = inspect_autostart_lnk(lnk_path)
+    old_target = str(info.get("target") or "").strip()
+    if old_target and not Path(old_target).exists():
+        ok, _msg = set_autostart(True, lnk_path=lnk_path)
+        if ok:
+            log("检测到开机自启快捷方式原路径已移动/失效，已自动更新为当前程序位置")
+
+
+def install_autostart():
+    ok, msg = set_autostart(True)
+    if not ok:
+        sys.exit(msg)
+    print(f"{msg}\n  快捷方式: {autostart_shortcut()}")
 
 
 def uninstall_autostart():
-    lnk = autostart_shortcut()
-    if lnk.exists():
-        lnk.unlink()
-        print(f"已移除开机自启: {lnk}")
-    else:
-        print("未找到开机自启快捷方式（本就没装）")
+    existed = is_autostart_enabled()
+    ok, msg = set_autostart(False)
+    if not ok:
+        sys.exit(msg)
+    print(f"{msg}: {autostart_shortcut()}" if existed else "未找到开机自启快捷方式（本就没装）")
 
 
 # ── 单实例锁 ─────────────────────────────────────────────────────────────────
@@ -1044,7 +1829,11 @@ def main():
             print(f"首次运行：已在 {HERE} 生成 config.json 模板。"
                   "请运行 python monitor.py（或双击 exe），在配置窗口里填写后自动保存。")
             sys.exit(1)
-        if _card_unfilled(cfg.get("card_gpt", "")) or _card_unfilled(cfg.get("card_glm", "")):
+        if not dash.key.startswith("dot_app_") or len(dash.dev) < 6:
+            print("未配置有效的 quote0_api_key / quote0_device_id，请先运行界面在「配置」窗口完成填写。")
+            sys.exit(1)
+        if any(cfg.get(fl, True) and _card_unfilled(str(cfg.get(f, "")).strip())
+               for f, fl, _ in PROVIDER_SLOTS):
             print(auto_fill_cards(cfg))
         result = dash.cycle(lambda m: print(m))
         ok = all((result.get(t[1]) or {}).get("ok") for t in dash.tasks())

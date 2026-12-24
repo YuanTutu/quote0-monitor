@@ -9,6 +9,10 @@
 - `glm/`：源自 [YuanTutu/quote0-glm](https://github.com/YuanTutu/quote0-glm)
   （本人项目，同样派生自 quote0-burnout，MIT）——render.py 与 glm.py
   （glm.py 已删除未使用的 format_text / is_configured）。
+- `agy/`：新增 Google Antigravity 官方 CLI（`agy usage --json`）配额抓取器
+  （`agy.py`，含 SHA-512 校验的官方 CLI 后台下载安装与登录引导）及
+  1-bit 独立卡片渲染器（`render.py`，复用 `burnout/assets/` 字体与
+  `logos/agy.png` 像素图标）。
 
 上游 MIT 协议要求保留版权与许可声明，详见
 <https://github.com/ajaxjiang96/quote0-burnout/blob/main/LICENSE>。
